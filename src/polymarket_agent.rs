@@ -6,8 +6,8 @@ use tokio::sync::RwLock;
 
 use crate::agent::{AgentConfig, AgentError, MarketTradingAgent};
 use crate::contracts::{
-    AgentHealth, MarketSnapshot, OpportunityCandidate, OpportunityDirection, PortfolioPosition,
-    PortfolioView, PositionCheck,
+    AgentHealth, HubSlice, MarketSnapshot, NewsEvent, OpportunityCandidate, OpportunityDirection,
+    PortfolioPosition, PortfolioView, PositionCheck,
 };
 use crate::data_hub::MarketDataHub;
 
@@ -25,7 +25,7 @@ trait UniverseScanner: Send + Sync {
 trait StrategyRunner: Send + Sync {
     async fn run(
         &self,
-        snapshot: &MarketSnapshot,
+        context: &StrategyContext,
         _portfolio: &PortfolioView,
         _now: DateTime<Utc>,
     ) -> Result<Vec<StrategySignal>, AgentError>;
@@ -58,6 +58,13 @@ struct StrategySignal {
     expected_edge: f64,
     time_horizon_secs: u64,
     risk_hints: BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Clone)]
+struct StrategyContext {
+    snapshot: MarketSnapshot,
+    recent_slices: Vec<HubSlice>,
+    recent_news: Vec<NewsEvent>,
 }
 
 #[derive(Default)]
@@ -94,10 +101,11 @@ struct MidpointDislocationRunner;
 impl StrategyRunner for MidpointDislocationRunner {
     async fn run(
         &self,
-        snapshot: &MarketSnapshot,
+        context: &StrategyContext,
         _portfolio: &PortfolioView,
         _now: DateTime<Utc>,
     ) -> Result<Vec<StrategySignal>, AgentError> {
+        let snapshot = &context.snapshot;
         let midpoint = match snapshot.book_ticker.midpoint {
             Some(midpoint) => midpoint,
             None => return Ok(Vec::new()),
@@ -114,12 +122,22 @@ impl StrategyRunner for MidpointDislocationRunner {
             OpportunityDirection::LongNo
         };
         let spread = snapshot.book_ticker.spread.unwrap_or(0.02).max(0.0);
-        let confidence = clamp01((1.0 - spread * 8.0).max(0.2));
+        let trend = midpoint_trend(&context.recent_slices, &snapshot.market_id).unwrap_or(0.0);
+        let catalyst = news_catalyst_score(&context.recent_news);
+        let trend_alignment = if direction_matches_trend(&direction, trend) {
+            0.12
+        } else {
+            -0.08
+        };
+        let confidence = clamp01((1.0 - spread * 8.0).max(0.2) + trend_alignment + catalyst * 0.15);
         let size_hint = top_size(snapshot).max(1.0).min(5_000.0);
 
         let mut risk_hints = BTreeMap::new();
         risk_hints.insert("max_notional_usd".to_string(), size_hint * 0.6);
         risk_hints.insert("stop_loss_pct".to_string(), 0.03);
+        risk_hints.insert("midpoint_trend".to_string(), trend);
+        risk_hints.insert("news_catalyst".to_string(), catalyst);
+        risk_hints.insert("news_count".to_string(), context.recent_news.len() as f64);
 
         Ok(vec![StrategySignal {
             market_id: snapshot.market_id.clone(),
@@ -138,10 +156,11 @@ struct OrderbookImbalanceRunner;
 impl StrategyRunner for OrderbookImbalanceRunner {
     async fn run(
         &self,
-        snapshot: &MarketSnapshot,
+        context: &StrategyContext,
         _portfolio: &PortfolioView,
         _now: DateTime<Utc>,
     ) -> Result<Vec<StrategySignal>, AgentError> {
+        let snapshot = &context.snapshot;
         let bid_size = snapshot
             .book_ticker
             .bids
@@ -173,12 +192,14 @@ impl StrategyRunner for OrderbookImbalanceRunner {
             OpportunityDirection::LongNo
         };
         let spread = snapshot.book_ticker.spread.unwrap_or(0.02).max(0.0);
-        let edge = (abs_imbalance * spread.max(0.01)).min(0.20);
-        let confidence = clamp01((abs_imbalance * 1.4).max(0.25));
+        let history_depth = historical_depth(&context.recent_slices, &snapshot.market_id);
+        let edge = (abs_imbalance * spread.max(0.01) * (1.0 + history_depth * 0.15)).min(0.20);
+        let confidence = clamp01((abs_imbalance * 1.4).max(0.25) + history_depth * 0.05);
 
         let mut risk_hints = BTreeMap::new();
         risk_hints.insert("imbalance".to_string(), imbalance);
         risk_hints.insert("max_notional_usd".to_string(), denom.min(4_000.0) * 0.4);
+        risk_hints.insert("history_points".to_string(), history_depth);
 
         Ok(vec![StrategySignal {
             market_id: snapshot.market_id.clone(),
@@ -186,6 +207,52 @@ impl StrategyRunner for OrderbookImbalanceRunner {
             confidence,
             expected_edge: edge,
             time_horizon_secs: 900,
+            risk_hints,
+        }])
+    }
+}
+
+struct SliceMomentumRunner;
+
+#[async_trait]
+impl StrategyRunner for SliceMomentumRunner {
+    async fn run(
+        &self,
+        context: &StrategyContext,
+        _portfolio: &PortfolioView,
+        _now: DateTime<Utc>,
+    ) -> Result<Vec<StrategySignal>, AgentError> {
+        let snapshot = &context.snapshot;
+        let trend = match midpoint_trend(&context.recent_slices, &snapshot.market_id) {
+            Some(trend) => trend,
+            None => return Ok(Vec::new()),
+        };
+        let abs_trend = trend.abs();
+        if abs_trend < 0.01 {
+            return Ok(Vec::new());
+        }
+
+        let direction = if trend > 0.0 {
+            OpportunityDirection::LongYes
+        } else {
+            OpportunityDirection::LongNo
+        };
+        let carry_forward_ratio = carry_forward_ratio(&context.recent_slices, &snapshot.market_id);
+        let news_catalyst = news_catalyst_score(&context.recent_news);
+
+        let mut risk_hints = BTreeMap::new();
+        risk_hints.insert("carry_forward_ratio".to_string(), carry_forward_ratio);
+        risk_hints.insert("news_catalyst".to_string(), news_catalyst);
+        risk_hints.insert("trend_strength".to_string(), abs_trend);
+
+        Ok(vec![StrategySignal {
+            market_id: snapshot.market_id.clone(),
+            direction,
+            confidence: clamp01(
+                abs_trend * 6.0 + news_catalyst * 0.10 - carry_forward_ratio * 0.25,
+            ),
+            expected_edge: (abs_trend * (1.0 - carry_forward_ratio).max(0.2)).min(0.25),
+            time_horizon_secs: 1_200,
             risk_hints,
         }])
     }
@@ -335,6 +402,7 @@ impl PolymarketAgent {
             strategy_runners: vec![
                 Box::<MidpointDislocationRunner>::new(MidpointDislocationRunner),
                 Box::<OrderbookImbalanceRunner>::new(OrderbookImbalanceRunner),
+                Box::<SliceMomentumRunner>::new(SliceMomentumRunner),
             ],
             opportunity_scorer: Box::<WeightedOpportunityScorer>::new(WeightedOpportunityScorer {
                 min_edge,
@@ -394,12 +462,10 @@ impl MarketTradingAgent for PolymarketAgent {
             let mut signals = Vec::new();
             let mut max_lag_ms = 0;
             for market_id in universe {
-                let snapshot = hub.get_snapshot(&market_id).await.map_err(|e| {
-                    AgentError::Data(format!("snapshot fetch failed for {market_id}: {e}"))
-                })?;
-                max_lag_ms = max_lag_ms.max(snapshot.quality_flags.source_lag_ms);
+                let context = load_strategy_context(hub, &market_id, now).await?;
+                max_lag_ms = max_lag_ms.max(context.snapshot.quality_flags.source_lag_ms);
                 for runner in &self.strategy_runners {
-                    let mut output = runner.run(&snapshot, portfolio, now).await?;
+                    let mut output = runner.run(&context, portfolio, now).await?;
                     signals.append(&mut output);
                 }
             }
@@ -524,6 +590,110 @@ fn top_size(snapshot: &MarketSnapshot) -> f64 {
         .map(|x| x.size)
         .unwrap_or(0.0);
     bid.max(ask)
+}
+
+async fn load_strategy_context(
+    hub: &dyn MarketDataHub,
+    market_id: &str,
+    now: DateTime<Utc>,
+) -> Result<StrategyContext, AgentError> {
+    let snapshot = hub
+        .get_snapshot(market_id)
+        .await
+        .map_err(|e| AgentError::Data(format!("snapshot fetch failed for {market_id}: {e}")))?;
+    let recent_slices = hub
+        .list_slices_range(now - chrono::Duration::minutes(15), now, 128)
+        .await
+        .unwrap_or_default();
+    let recent_news = hub
+        .get_news(market_id, now - chrono::Duration::hours(8), 16)
+        .await
+        .unwrap_or_default();
+
+    Ok(StrategyContext {
+        snapshot,
+        recent_slices,
+        recent_news,
+    })
+}
+
+fn midpoint_trend(slices: &[HubSlice], market_id: &str) -> Option<f64> {
+    let mut first = None;
+    let mut last = None;
+    for slice in slices {
+        let snapshot = slice.markets.get(market_id)?;
+        let midpoint = snapshot
+            .book_ticker
+            .midpoint
+            .or(snapshot.book_ticker.last_trade)?;
+        if first.is_none() {
+            first = Some(midpoint);
+        }
+        last = Some(midpoint);
+    }
+    match (first, last) {
+        (Some(start), Some(end)) => Some(end - start),
+        _ => None,
+    }
+}
+
+fn carry_forward_ratio(slices: &[HubSlice], market_id: &str) -> f64 {
+    let mut total = 0.0;
+    let mut carried = 0.0;
+    for slice in slices {
+        if let Some(snapshot) = slice.markets.get(market_id) {
+            total += 1.0;
+            if snapshot.carried_forward {
+                carried += 1.0;
+            }
+        }
+    }
+    if total <= f64::EPSILON {
+        0.0
+    } else {
+        carried / total
+    }
+}
+
+fn historical_depth(slices: &[HubSlice], market_id: &str) -> f64 {
+    slices
+        .iter()
+        .filter(|slice| slice.markets.contains_key(market_id))
+        .count() as f64
+}
+
+fn news_catalyst_score(news: &[NewsEvent]) -> f64 {
+    if news.is_empty() {
+        return 0.0;
+    }
+
+    let mut score = 0.0;
+    for event in news {
+        let headline = event.headline.to_ascii_lowercase();
+        if headline.contains("breaking") || headline.contains("urgent") {
+            score += 0.45;
+        }
+        if headline.contains("fed")
+            || headline.contains("rates")
+            || headline.contains("inflation")
+            || headline.contains("cpi")
+            || headline.contains("bitcoin")
+            || headline.contains("crypto")
+            || headline.contains("trump")
+            || headline.contains("election")
+        {
+            score += 0.25;
+        }
+    }
+    (score / news.len() as f64).clamp(0.0, 1.0)
+}
+
+fn direction_matches_trend(direction: &OpportunityDirection, trend: f64) -> bool {
+    match direction {
+        OpportunityDirection::LongYes => trend >= 0.0,
+        OpportunityDirection::LongNo => trend <= 0.0,
+        OpportunityDirection::Flat => true,
+    }
 }
 
 fn is_polymarket_market_id(market_id: &str) -> bool {
